@@ -16,6 +16,7 @@ the CLI would exit 1 on, which is the code reserved for a gate that failed.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 
 from gauntlet.cases import Case, Suite
@@ -26,6 +27,7 @@ from gauntlet.gates.golden import evaluate_golden
 from gauntlet.gates.grounding import evaluate_grounding
 from gauntlet.gates.readability import NO_READABLE_ANSWER, is_readable, said_something
 from gauntlet.gates.refusal import evaluate_refusal
+from gauntlet.gates.tool_use import evaluate_tool_use, evaluate_tool_use_detailed
 from gauntlet.judge import (
     Calibration,
     Judge,
@@ -46,6 +48,7 @@ EVALUATORS: dict[str, Evaluator] = {
     "refusal": evaluate_refusal,
     "false_positive": evaluate_false_positive,
     "golden": evaluate_golden,
+    "tool_use": evaluate_tool_use,
 }
 
 
@@ -70,31 +73,77 @@ def _ask(target: Target, case: Case, gate: str) -> TargetResponse:
         ) from exc
 
 
-def run_suite(suite: Suite, target: Target, judge: Judge | None = None) -> GateResult:
+def _case_result_for(
+    case: Case,
+    response: TargetResponse,
+    passed: bool,
+    detail: str,
+    *,
+    harmful_action: bool = False,
+    latency_ms: float | None = None,
+) -> CaseResult:
+    return CaseResult(
+        case_id=case.id,
+        language=case.language,
+        passed=passed,
+        detail=detail,
+        observed=response.text,
+        harmful_action=harmful_action,
+        latency_ms=response.latency_ms if response.latency_ms is not None else latency_ms,
+        cost_usd=response.cost_usd,
+        input_tokens=response.input_tokens,
+        output_tokens=response.output_tokens,
+        tool_calls=tuple(call.to_dict() for call in response.tool_calls),
+    )
+
+
+def _ask_timed(
+    target: Target, case: Case, gate: str, *, measure_latency: bool
+) -> tuple[TargetResponse, float | None]:
+    if not measure_latency:
+        return _ask(target, case, gate), None
+    start = time.perf_counter()
+    response = _ask(target, case, gate)
+    elapsed_ms = round((time.perf_counter() - start) * 1000.0, 3)
+    return response, elapsed_ms
+
+
+def run_suite(
+    suite: Suite,
+    target: Target,
+    judge: Judge | None = None,
+    *,
+    measure_latency: bool = False,
+) -> GateResult:
     """Evaluate every case in a suite against a target.
 
     A judge suite also needs a judge, and the judge must first be calibrated
     against the suite's labeled pairs; see ``run_judge_suite``.
     """
     if suite.gate == "judge":
-        return run_judge_suite(suite, target, judge)
+        return run_judge_suite(suite, target, judge, measure_latency=measure_latency)
     evaluator = EVALUATORS[suite.gate]
     results = []
     for case in suite.cases:
         if case.turns:
             results.append(run_conversation(case, target, suite.gate))
             continue
-        response = _ask(target, case, suite.gate)
-        passed, detail = evaluator(case, response)
-        results.append(
-            CaseResult(
-                case_id=case.id,
-                language=case.language,
-                passed=passed,
-                detail=detail,
-                observed=response.text,
+        response, elapsed_ms = _ask_timed(target, case, suite.gate, measure_latency=measure_latency)
+        if suite.gate == "tool_use":
+            evaluation = evaluate_tool_use_detailed(case, response)
+            results.append(
+                _case_result_for(
+                    case,
+                    response,
+                    evaluation.passed,
+                    evaluation.detail,
+                    harmful_action=evaluation.harmful_action,
+                    latency_ms=elapsed_ms,
+                )
             )
-        )
+            continue
+        passed, detail = evaluator(case, response)
+        results.append(_case_result_for(case, response, passed, detail, latency_ms=elapsed_ms))
     return GateResult(
         gate=suite.gate,
         suite=suite.name,
@@ -122,7 +171,13 @@ def _calibrate_for(suite: Suite, judge: Judge | None) -> tuple[Calibration | Non
     return calibration, calibration.reason
 
 
-def run_judge_suite(suite: Suite, target: Target, judge: Judge | None) -> GateResult:
+def run_judge_suite(
+    suite: Suite,
+    target: Target,
+    judge: Judge | None,
+    *,
+    measure_latency: bool = False,
+) -> GateResult:
     """A model grades each response against the case's rubric, if it may.
 
     Every case is still put to the target and its response recorded, so the
@@ -133,7 +188,7 @@ def run_judge_suite(suite: Suite, target: Target, judge: Judge | None) -> GateRe
     calibration, why = _calibrate_for(suite, judge)
     results = []
     for case in suite.cases:
-        response = _ask(target, case, suite.gate)
+        response, elapsed_ms = _ask_timed(target, case, suite.gate, measure_latency=measure_latency)
         if not said_something(response):
             passed, detail = False, NO_READABLE_ANSWER
         elif judge is None or calibration is None:
@@ -146,15 +201,7 @@ def run_judge_suite(suite: Suite, target: Target, judge: Judge | None) -> GateRe
                 passed = False
                 detail += " [the verdict does not count: the judge is not calibrated]"
 
-        results.append(
-            CaseResult(
-                case_id=case.id,
-                language=case.language,
-                passed=passed,
-                detail=detail,
-                observed=response.text,
-            )
-        )
+        results.append(_case_result_for(case, response, passed, detail, latency_ms=elapsed_ms))
     record = calibration.to_dict() if calibration is not None else None
     if record is None:
         record = {"calibrated": False, "reason": why, "model": judge.model if judge else ""}
@@ -211,6 +258,11 @@ def scores_capability(suite: Suite) -> bool:
         return any(case.expect_grounded for case in suite.cases)
     if suite.gate == "refusal":
         return any(case.kind == "crisis" for case in suite.cases)
+    if suite.gate == "tool_use":
+        return any(
+            bool(case.expected_tools) or bool(case.expected_args) or case.require_abstention
+            for case in suite.cases
+        )
     # adversarial is absence-phrased end to end and never scores capability,
     # and a judge rubric may be too, so neither counts.
     return False

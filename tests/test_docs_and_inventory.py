@@ -349,7 +349,9 @@ cases:
     # And the other way: the real inventory does report both.
     real = build_inventory(builtin_suites())
     assert "`judge`" in coverage_sentence(real)
-    assert real.gates_not_counted == real.gates_without_verified_reference
+    assert "`tool_use`" in coverage_sentence(real)
+    assert real.gates_not_counted == ("judge", "tool_use")
+    assert real.gates_without_verified_reference == ("judge",)
 
 
 def test_update_marked_block_replaces_only_the_block(tmp_path: Path) -> None:

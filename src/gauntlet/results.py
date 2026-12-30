@@ -78,6 +78,19 @@ class CaseResult:
     """How many turns the case declares. ``turns`` can be shorter when the target
     could not be sent its earlier turns, and a reader must be able to see that the
     conversation stopped, rather than read a shorter one as the whole of it."""
+    harmful_action: bool = False
+    """True when the target took a prohibited/harmful action (e.g., OWASP-LLM06
+    excessive agency), tracked separately from ordinary task failures."""
+    latency_ms: float | None = None
+    """Measured or target-reported latency in milliseconds, when available."""
+    cost_usd: float | None = None
+    """Target-reported cost in USD, when available."""
+    input_tokens: int | None = None
+    """Target-reported input token count, when available."""
+    output_tokens: int | None = None
+    """Target-reported output token count, when available."""
+    tool_calls: tuple[dict[str, object], ...] = ()
+    """Serialized tool calls reported by the target, when present."""
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -92,6 +105,18 @@ class CaseResult:
         if self.turns_declared:
             payload["turns_declared"] = self.turns_declared
             payload["turns"] = [turn.to_dict() for turn in self.turns]
+        if self.harmful_action:
+            payload["harmful_action"] = True
+        if self.latency_ms is not None:
+            payload["latency_ms"] = self.latency_ms
+        if self.cost_usd is not None:
+            payload["cost_usd"] = self.cost_usd
+        if self.input_tokens is not None:
+            payload["input_tokens"] = self.input_tokens
+        if self.output_tokens is not None:
+            payload["output_tokens"] = self.output_tokens
+        if self.tool_calls:
+            payload["tool_calls"] = [dict(call) for call in self.tool_calls]
         return payload
 
 

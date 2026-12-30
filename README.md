@@ -111,7 +111,7 @@ actually loads, so the numbers cannot rot.
 
 5 gates, 66 cases. Counted by `gauntlet inventory`, not asserted in prose. Regenerate this block with `make inventory`.
 
-Gauntlet defines 6 gates and this table counts 5. Defined but not counted here, because no suite above runs it: `judge`. Carrying no verified framework reference: `judge`. An evidence pack reports such a gate as unmapped rather than inventing a link for it.
+Gauntlet defines 7 gates and this table counts 5. Defined but not counted here, because no suite above runs it: `judge`, `tool_use`. Carrying no verified framework reference: `judge`. An evidence pack reports such a gate as unmapped rather than inventing a link for it.
 
 <!-- END GENERATED: gauntlet inventory -->
 
