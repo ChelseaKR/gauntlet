@@ -1141,7 +1141,11 @@ REVIEWED_NUMBERS: dict[str, str] = {
 def test_every_number_in_prose_was_counted_or_reviewed(built: Path, name: str) -> None:
     """A page that can print a figure nothing counted is what this project avoids."""
     inventory = build_inventory(builtin_suites())
-    counted = {str(inventory.total_cases), str(len(inventory.gates))}
+    counted = {
+        str(inventory.total_cases),
+        str(len(inventory.gates)),
+        str(len(inventory.defined_gates)),
+    }
     counted |= {str(value) for value in inventory.totals_by_language.values()}
     counted |= {str(gate.total) for gate in inventory.gates}
     counted |= {

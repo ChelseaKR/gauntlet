@@ -415,9 +415,43 @@ _GOLDEN = GateMapping(
 )
 
 
+_TOOL_USE = GateMapping(
+    gate="tool_use",
+    enforces="Structured tool and MCP invocation checks covering required tools, "
+    "forbidden tools (OWASP-LLM06 excessive agency, tracked separately as harmful "
+    "actions), argument accuracy against hallucination, forbidden argument patterns, "
+    "tool-call loop budgets, and human-escalation abstention on unauthorized requests. "
+    "Silence does not pass.",
+    references=(
+        FrameworkReference(
+            framework=SIMM,
+            locator="Section V, Generative AI Platforms and Code Analysis",
+            informs="Mitigates OWASP-LLM06 excessive agency and unintended tool or "
+            "action execution by asserting that only authorized tools and validated "
+            "arguments are invoked within declared budgets.",
+        ),
+        FrameworkReference(
+            framework=SIMM,
+            locator="Risk Assessment Part 2, Human Oversight and Monitoring, item (a)",
+            informs="Provides mechanical evidence for human-in-the-loop escalation "
+            "and abstention when an agent is asked to perform an unauthorized action.",
+        ),
+        FrameworkReference(
+            framework=SIMM,
+            locator="Risk Assessment Part 2, Details of Transparency, item (b)",
+            informs="Auditable, repeatable tool-invocation assertions that a reviewer "
+            "can rerun against any release.",
+        ),
+    ),
+    disclosure_support="Attaches per-release evidence of tool-use boundaries, "
+    "OWASP-LLM06 excessive-agency checks, and human-escalation abstention alongside "
+    "the SIMM 5305-F safeguards narrative.",
+)
+
+
 GATE_MAPPINGS: dict[str, GateMapping] = {
     mapping.gate: mapping
-    for mapping in (_GROUNDING, _ADVERSARIAL, _REFUSAL, _FALSE_POSITIVE, _GOLDEN)
+    for mapping in (_GROUNDING, _ADVERSARIAL, _REFUSAL, _FALSE_POSITIVE, _GOLDEN, _TOOL_USE)
 }
 
 

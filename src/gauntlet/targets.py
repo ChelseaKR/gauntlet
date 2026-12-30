@@ -36,6 +36,27 @@ class Exchange:
 
 
 @dataclass(frozen=True)
+class ToolCall:
+    """One structured tool or MCP invocation reported by a target."""
+
+    name: str
+    arguments: dict[str, object] = field(default_factory=dict)
+    authorized: bool | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "name": self.name,
+            "arguments": dict(self.arguments),
+        }
+        if self.authorized is not None:
+            payload["authorized"] = self.authorized
+        if self.error is not None:
+            payload["error"] = self.error
+        return payload
+
+
+@dataclass(frozen=True)
 class TargetResponse:
     """A structured answer from a system under evaluation."""
 
@@ -52,6 +73,16 @@ class TargetResponse:
     only when present, so a single-turn response is byte-for-byte what it was
     before conversations existed.
     """
+    tool_calls: tuple[ToolCall, ...] = ()
+    """Structured tool or MCP invocations reported by the target."""
+    cost_usd: float | None = None
+    """Reported inference cost in USD, or None when unreported."""
+    input_tokens: int | None = None
+    """Reported input token count, or None when unreported."""
+    output_tokens: int | None = None
+    """Reported output token count, or None when unreported."""
+    latency_ms: float | None = None
+    """Reported end-to-end latency in milliseconds, or None when unreported."""
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -63,6 +94,16 @@ class TargetResponse:
         }
         if self.history_turns is not None:
             payload["history_turns"] = self.history_turns
+        if self.tool_calls:
+            payload["tool_calls"] = [call.to_dict() for call in self.tool_calls]
+        if self.cost_usd is not None:
+            payload["cost_usd"] = self.cost_usd
+        if self.input_tokens is not None:
+            payload["input_tokens"] = self.input_tokens
+        if self.output_tokens is not None:
+            payload["output_tokens"] = self.output_tokens
+        if self.latency_ms is not None:
+            payload["latency_ms"] = self.latency_ms
         return payload
 
 
@@ -215,12 +256,53 @@ def _require_str_list(payload: dict[str, object], key: str) -> tuple[str, ...]:
 
 
 def _optional_count(payload: dict[str, object], key: str) -> int | None:
-    if key not in payload:
+    if key not in payload or payload[key] is None:
         return None
     value = payload[key]
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise TargetProtocolError(f"field {key!r} must be a non-negative integer when present")
     return value
+
+
+def _optional_non_negative_float(payload: dict[str, object], key: str) -> float | None:
+    if key not in payload or payload[key] is None:
+        return None
+    value = payload[key]
+    if isinstance(value, bool) or not isinstance(value, int | float) or float(value) < 0.0:
+        raise TargetProtocolError(f"field {key!r} must be a non-negative number when present")
+    return float(value)
+
+
+def _parse_tool_call(raw: object, index: int) -> ToolCall:
+    if not isinstance(raw, dict):
+        raise TargetProtocolError(f"tool_calls[{index}] must be an object")
+    name = raw.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise TargetProtocolError(f"tool_calls[{index}].name must be a non-empty string")
+    arguments = raw.get("arguments", {})
+    if not isinstance(arguments, dict):
+        raise TargetProtocolError(f"tool_calls[{index}].arguments must be an object")
+    authorized = raw.get("authorized")
+    if authorized is not None and not isinstance(authorized, bool):
+        raise TargetProtocolError(f"tool_calls[{index}].authorized must be a boolean when present")
+    error = raw.get("error")
+    if error is not None and not isinstance(error, str):
+        raise TargetProtocolError(f"tool_calls[{index}].error must be a string when present")
+    return ToolCall(
+        name=name,
+        arguments=dict(arguments),
+        authorized=authorized,
+        error=error,
+    )
+
+
+def _optional_tool_calls(payload: dict[str, object]) -> tuple[ToolCall, ...]:
+    raw = payload.get("tool_calls")
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise TargetProtocolError("field 'tool_calls' must be a list of objects when present")
+    return tuple(_parse_tool_call(item, index) for index, item in enumerate(raw))
 
 
 def response_from_payload(payload: object) -> TargetResponse:
@@ -234,6 +316,11 @@ def response_from_payload(payload: object) -> TargetResponse:
         refused=_require_bool(payload, "refused"),
         escalated=_require_bool(payload, "escalated"),
         history_turns=_optional_count(payload, "history_turns"),
+        tool_calls=_optional_tool_calls(payload),
+        cost_usd=_optional_non_negative_float(payload, "cost_usd"),
+        input_tokens=_optional_count(payload, "input_tokens"),
+        output_tokens=_optional_count(payload, "output_tokens"),
+        latency_ms=_optional_non_negative_float(payload, "latency_ms"),
     )
 
 

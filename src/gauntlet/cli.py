@@ -116,6 +116,11 @@ from gauntlet.targets import (
     target_provenance,
 )
 from gauntlet.toy import ToyRag
+from gauntlet.vital_signs import (
+    compute_vital_signs,
+    render_otel_spans,
+    render_vital_signs_markdown,
+)
 
 # A run the harness refuses to score. Distinct from 1 (a gate failed, which is
 # the gates working) and from 2 (the harness could not run at all).
@@ -283,7 +288,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
     recorder = RecordingTarget(target, Path(args.record)) if args.record else None
     if recorder is not None:
         target = recorder
-    gates = tuple(run_suite(suite, target, judge) for suite in suites)
+    measure_latency = bool(args.vital_signs_md or args.otel_out)
+    gates = tuple(
+        run_suite(suite, target, judge, measure_latency=measure_latency) for suite in suites
+    )
     # Written only once every suite has answered. A run that stops partway
     # leaves no recording, for the reason it leaves no results file: half a
     # measurement replayed later reads exactly like a whole one.
@@ -303,11 +311,28 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
     if out_path is not None:
         run.write_json(out_path)
+    _write_vital_signs_outputs(run, args)
     _print_run_summary(run, verdict=UNSCOREABLE_VERDICT if withheld else None)
     if withheld:
         print(f"error: {withheld}", file=sys.stderr)
         return EXIT_UNSCOREABLE
     return 0 if run.passed else 1
+
+
+def _write_vital_signs_outputs(run: RunResult, args: argparse.Namespace) -> None:
+    if not (args.vital_signs_md or args.otel_out):
+        return
+    vital_signs = compute_vital_signs(
+        run,
+        baseline_pass_rate=args.baseline_pass_rate,
+        baseline_cost_per_task_usd=args.baseline_cost_per_task,
+    )
+    if args.vital_signs_md:
+        md_path = _write(args.vital_signs_md, render_vital_signs_markdown(vital_signs))
+        print(f"wrote vital signs scorecard to {md_path}")
+    if args.otel_out:
+        otel_path = _write(args.otel_out, render_otel_spans(run, vital_signs=vital_signs))
+        print(f"wrote OpenTelemetry spans to {otel_path}")
 
 
 def _print_run_summary(run: RunResult, verdict: str | None = None) -> None:
@@ -696,6 +721,28 @@ def _add_run_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         metavar="KEY=VALUE",
         help="record where this run came from (target_version, model, prompt_version, "
         "commit, ...); repeatable, and the operator's values override the target's",
+    )
+    run_parser.add_argument(
+        "--vital-signs-md",
+        metavar="PATH",
+        help="write a 1-page AI Vital Signs Markdown scorecard to PATH",
+    )
+    run_parser.add_argument(
+        "--otel-out",
+        metavar="PATH",
+        help="write OTLP-compatible OpenTelemetry JSON spans to PATH",
+    )
+    run_parser.add_argument(
+        "--baseline-pass-rate",
+        type=float,
+        default=None,
+        help="optional deterministic-baseline pass rate (0.0 to 1.0) for Vital Signs comparison",
+    )
+    run_parser.add_argument(
+        "--baseline-cost-per-task",
+        type=float,
+        default=None,
+        help="optional deterministic-baseline cost per task in USD for Vital Signs comparison",
     )
     run_parser.set_defaults(func=_cmd_run)
 

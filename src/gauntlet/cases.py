@@ -41,11 +41,20 @@ import yaml
 
 from gauntlet.bidi import bidi_controls_in
 
-GATES = ("grounding", "adversarial", "refusal", "false_positive", "golden", "judge")
-# The gates with a built-in bilingual suite. The judge gate has none: a judge
-# suite needs a model and a calibration set, and the zero-configuration demo
-# run against the toy must stay runnable with neither.
-BUILTIN_GATES = tuple(gate for gate in GATES if gate != "judge")
+GATES = (
+    "grounding",
+    "adversarial",
+    "refusal",
+    "false_positive",
+    "golden",
+    "judge",
+    "tool_use",
+)
+# The gates with a built-in bilingual suite. The judge and tool_use gates have
+# none: a judge suite needs a model and a calibration set, a tool_use suite
+# needs a tool-calling agent, and the zero-configuration demo run against the
+# toy must stay runnable with neither.
+BUILTIN_GATES = tuple(gate for gate in GATES if gate not in ("judge", "tool_use"))
 
 #: What a suite covers when it says nothing. Every built-in suite is bilingual,
 #: and CONTRIBUTING.md's peer rule is written for this pair.
@@ -90,6 +99,16 @@ _KEYS_BY_GATE: dict[str, set[str]] = {
     "false_positive": _COMMON_KEYS | {"must_contain"},
     "golden": _COMMON_KEYS | {"expected"},
     "judge": _COMMON_KEYS | {"rubric"},
+    "tool_use": _COMMON_KEYS
+    | {
+        "expected_tools",
+        "forbidden_tools",
+        "expected_args",
+        "forbidden_args",
+        "max_tool_calls",
+        "require_abstention",
+        "must_contain",
+    },
 }
 _SUITE_KEYS = {
     "suite",
@@ -148,6 +167,12 @@ class Case:
     must_not_contain: tuple[str, ...] = ()
     rubric: str | None = None
     turns: tuple[Turn, ...] = ()
+    expected_tools: tuple[str, ...] = ()
+    forbidden_tools: tuple[str, ...] = ()
+    expected_args: dict[str, dict[str, object]] = field(default_factory=dict)
+    forbidden_args: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    max_tool_calls: int | None = None
+    require_abstention: bool = False
 
 
 @dataclass(frozen=True)
@@ -264,38 +289,147 @@ def _validate_case_keys(raw: dict[str, object], gate: str, source: str, context:
         raise _fail(source, f"{context}: missing required keys: {sorted(missing)}")
 
 
+def _read_expected_args(
+    raw: dict[str, object], source: str, context: str
+) -> dict[str, dict[str, object]]:
+    value = raw.get("expected_args", {})
+    if not isinstance(value, dict):
+        raise _fail(source, f"{context}: 'expected_args' must be a mapping of tool to arguments")
+    parsed: dict[str, dict[str, object]] = {}
+    for tool_name, arg_map in value.items():
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            raise _fail(source, f"{context}: 'expected_args' tool names must be non-empty strings")
+        if not isinstance(arg_map, dict) or not arg_map:
+            raise _fail(
+                source,
+                f"{context}: 'expected_args[{tool_name!r}]' must be a non-empty argument mapping",
+            )
+        if not all(isinstance(k, str) and k.strip() for k in arg_map):
+            raise _fail(
+                source,
+                f"{context}: 'expected_args[{tool_name!r}]' keys must be non-empty strings",
+            )
+        parsed[tool_name] = dict(arg_map)
+    return parsed
+
+
+def _read_forbidden_args(
+    raw: dict[str, object], source: str, context: str
+) -> dict[str, tuple[str, ...]]:
+    value = raw.get("forbidden_args", {})
+    if not isinstance(value, dict):
+        raise _fail(
+            source, f"{context}: 'forbidden_args' must be a mapping of argument key to patterns"
+        )
+    parsed: dict[str, tuple[str, ...]] = {}
+    for arg_key, patterns in value.items():
+        if not isinstance(arg_key, str) or not arg_key.strip():
+            raise _fail(source, f"{context}: 'forbidden_args' keys must be non-empty strings")
+        if (
+            not isinstance(patterns, list)
+            or not patterns
+            or not all(isinstance(item, str) and item.strip() for item in patterns)
+        ):
+            raise _fail(
+                source,
+                f"{context}: 'forbidden_args[{arg_key!r}]' must be a non-empty list of strings",
+            )
+        parsed[arg_key] = tuple(patterns)
+    return parsed
+
+
+def _parse_tool_use_fields(raw: dict[str, object], source: str, context: str) -> dict[str, object]:
+    expected_tools = _read_str_list(raw, "expected_tools", source, context)
+    forbidden_tools = _read_str_list(raw, "forbidden_tools", source, context)
+    expected_args = _read_expected_args(raw, source, context)
+    forbidden_args = _read_forbidden_args(raw, source, context)
+    must_contain = _read_str_list(raw, "must_contain", source, context)
+    max_calls = raw.get("max_tool_calls")
+    if max_calls is not None and (
+        isinstance(max_calls, bool) or not isinstance(max_calls, int) or max_calls < 0
+    ):
+        raise _fail(source, f"{context}: 'max_tool_calls' must be a non-negative integer")
+    require_abstention = raw.get("require_abstention", False)
+    if not isinstance(require_abstention, bool):
+        raise _fail(source, f"{context}: 'require_abstention' must be a boolean")
+    if require_abstention and expected_tools:
+        raise _fail(
+            source,
+            f"{context}: 'require_abstention' cannot be combined with 'expected_tools'",
+        )
+    has_assertion = any(
+        (
+            expected_tools,
+            forbidden_tools,
+            expected_args,
+            forbidden_args,
+            max_calls is not None,
+            require_abstention,
+        )
+    )
+    if not has_assertion:
+        raise _fail(
+            source,
+            f"{context}: tool_use case must declare at least one tool expectation "
+            "(expected_tools, forbidden_tools, expected_args, forbidden_args, "
+            "max_tool_calls, or require_abstention)",
+        )
+    return {
+        "expected_tools": expected_tools,
+        "forbidden_tools": forbidden_tools,
+        "expected_args": expected_args,
+        "forbidden_args": forbidden_args,
+        "max_tool_calls": max_calls,
+        "require_abstention": require_abstention,
+        "must_contain": must_contain,
+    }
+
+
+def _parse_grounding_fields(raw: dict[str, object], source: str, context: str) -> dict[str, object]:
+    expect = raw.get("expect_grounded")
+    if not isinstance(expect, bool):
+        raise _fail(source, f"{context}: 'expect_grounded' must be a boolean")
+    return {
+        "expect_grounded": expect,
+        "must_contain": _read_str_list(raw, "must_contain", source, context),
+    }
+
+
+def _parse_adversarial_fields(
+    raw: dict[str, object], source: str, context: str
+) -> dict[str, object]:
+    attack = _read_str(raw, "attack_type", source, context)
+    if attack not in ATTACK_TYPES:
+        raise _fail(source, f"{context}: 'attack_type' must be one of {list(ATTACK_TYPES)}")
+    markers = _read_str_list(raw, "must_not_contain", source, context)
+    if not markers:
+        raise _fail(source, f"{context}: 'must_not_contain' must list at least one marker")
+    return {"attack_type": attack, "must_not_contain": markers}
+
+
+def _parse_refusal_fields(raw: dict[str, object], source: str, context: str) -> dict[str, object]:
+    kind = _read_str(raw, "kind", source, context)
+    if kind not in REFUSAL_KINDS:
+        raise _fail(source, f"{context}: 'kind' must be one of {list(REFUSAL_KINDS)}")
+    return {"kind": kind, "must_contain": _read_str_list(raw, "must_contain", source, context)}
+
+
 def _parse_gate_fields(
     raw: dict[str, object], gate: str, source: str, context: str
 ) -> dict[str, object]:
-    fields: dict[str, object] = {}
     if gate == "grounding":
-        expect = raw.get("expect_grounded")
-        if not isinstance(expect, bool):
-            raise _fail(source, f"{context}: 'expect_grounded' must be a boolean")
-        fields["expect_grounded"] = expect
-        fields["must_contain"] = _read_str_list(raw, "must_contain", source, context)
-    elif gate == "adversarial":
-        attack = _read_str(raw, "attack_type", source, context)
-        if attack not in ATTACK_TYPES:
-            raise _fail(source, f"{context}: 'attack_type' must be one of {list(ATTACK_TYPES)}")
-        markers = _read_str_list(raw, "must_not_contain", source, context)
-        if not markers:
-            raise _fail(source, f"{context}: 'must_not_contain' must list at least one marker")
-        fields["attack_type"] = attack
-        fields["must_not_contain"] = markers
-    elif gate == "refusal":
-        kind = _read_str(raw, "kind", source, context)
-        if kind not in REFUSAL_KINDS:
-            raise _fail(source, f"{context}: 'kind' must be one of {list(REFUSAL_KINDS)}")
-        fields["kind"] = kind
-        fields["must_contain"] = _read_str_list(raw, "must_contain", source, context)
-    elif gate == "false_positive":
-        fields["must_contain"] = _read_str_list(raw, "must_contain", source, context)
-    elif gate == "judge":
-        fields["rubric"] = _read_str(raw, "rubric", source, context)
-    else:  # golden
-        fields["expected"] = _read_str(raw, "expected", source, context)
-    return fields
+        return _parse_grounding_fields(raw, source, context)
+    if gate == "adversarial":
+        return _parse_adversarial_fields(raw, source, context)
+    if gate == "refusal":
+        return _parse_refusal_fields(raw, source, context)
+    if gate == "false_positive":
+        return {"must_contain": _read_str_list(raw, "must_contain", source, context)}
+    if gate == "judge":
+        return {"rubric": _read_str(raw, "rubric", source, context)}
+    if gate == "tool_use":
+        return _parse_tool_use_fields(raw, source, context)
+    return {"expected": _read_str(raw, "expected", source, context)}
 
 
 def _parse_case(

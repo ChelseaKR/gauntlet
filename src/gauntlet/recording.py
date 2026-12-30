@@ -61,8 +61,10 @@ from gauntlet.targets import (
     Exchange,
     Target,
     TargetError,
+    TargetProtocolError,
     TargetResponse,
     converse_with,
+    response_from_payload,
     supports_history,
     target_provenance,
 )
@@ -120,32 +122,10 @@ def _response_from(payload: object, where: str) -> TargetResponse:
     text = payload.get("text")
     if not isinstance(text, str):
         raise RecordingError(f"{where}: 'response.text' is missing or not a string")
-
-    def _strings(name: str) -> tuple[str, ...]:
-        raw = payload.get(name, [])
-        if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
-            raise RecordingError(f"{where}: 'response.{name}' must be a list of strings")
-        return tuple(raw)
-
-    def _flag(name: str) -> bool:
-        raw = payload.get(name, False)
-        if not isinstance(raw, bool):
-            raise RecordingError(f"{where}: 'response.{name}' must be true or false")
-        return raw
-
-    history_turns = payload.get("history_turns")
-    if history_turns is not None and (
-        isinstance(history_turns, bool) or not isinstance(history_turns, int) or history_turns < 0
-    ):
-        raise RecordingError(f"{where}: 'response.history_turns' must be a non-negative integer")
-    return TargetResponse(
-        text=text,
-        citations=_strings("citations"),
-        context_ids=_strings("context_ids"),
-        refused=_flag("refused"),
-        escalated=_flag("escalated"),
-        history_turns=history_turns,
-    )
+    try:
+        return response_from_payload(payload)
+    except TargetProtocolError as exc:
+        raise RecordingError(f"{where}: {exc}") from exc
 
 
 def _history_from(raw: object, where: str) -> tuple[Exchange, ...]:

@@ -218,6 +218,18 @@ GRADERS: tuple[GraderMapping, ...] = (
             "`gauntlet.judge` on the ResultSet"
         ),
     ),
+    GraderMapping(
+        gate="tool_use",
+        grader_type="gauntlet_tool_use",
+        handler="gauntlet.gates.tool_use:evaluate_tool_use",
+        nearest="none: EvalPort has no structured tool-use agency grader",
+        differs=(
+            "evaluates structured `TargetResponse.tool_calls` for required tools, "
+            "forbidden tools (OWASP-LLM06 excessive agency), argument accuracy, "
+            "forbidden argument patterns, loop-budget caps, and human-escalation "
+            "abstention, while separating harmful actions from ordinary task failures"
+        ),
+    ),
 )
 
 _BY_GATE = {mapping.gate: mapping for mapping in GRADERS}
