@@ -52,6 +52,8 @@ from gauntlet.evidence import (
 )
 from gauntlet.inventory import build_inventory
 from gauntlet.mapping import UNVERIFIED_IDENTIFIERS
+from gauntlet.regression_demo import build_regression_bundle
+from gauntlet.regression_html import extract_otel_spans
 from gauntlet.report import render_markdown
 from gauntlet.results import run_summary_lines
 from gauntlet.site import (
@@ -435,7 +437,13 @@ def test_every_table_is_named_and_every_header_scoped(built: Path, name: str) ->
 def test_the_pages_that_carry_tables_carry_them(built: Path) -> None:
     """Guard the check above against a build that emits no table at all."""
     with_tables = {name for name in PAGE_NAMES if parse(built / name).tables}
-    assert with_tables == {"gates.html", "california.html", "action.html"}
+    assert with_tables == {
+        "index.html",
+        "gates.html",
+        "regression.html",
+        "california.html",
+        "action.html",
+    }
 
 
 @pytest.mark.parametrize("name", PAGE_NAMES)
@@ -1141,10 +1149,18 @@ REVIEWED_NUMBERS: dict[str, str] = {
 def test_every_number_in_prose_was_counted_or_reviewed(built: Path, name: str) -> None:
     """A page that can print a figure nothing counted is what this project avoids."""
     inventory = build_inventory(builtin_suites())
+    regression = build_regression_bundle()
+    otel_spans = extract_otel_spans(regression.candidate_otel)
     counted = {
         str(inventory.total_cases),
         str(len(inventory.gates)),
         str(len(inventory.defined_gates)),
+        str(len(regression.suites)),
+        str(regression.candidate_vital_signs.total_cases),
+        str(regression.candidate_vital_signs.passed_cases),
+        str(regression.candidate_vital_signs.failed_cases),
+        str(regression.candidate_vital_signs.harmful_action_count),
+        str(len(otel_spans)),
     }
     counted |= {str(value) for value in inventory.totals_by_language.values()}
     counted |= {str(gate.total) for gate in inventory.gates}
@@ -1215,6 +1231,8 @@ TEXT_PAIRS: tuple[tuple[str, str, str], ...] = (
     ("ink", "surface-raised", "table body text and the nav bar"),
     ("ink", "notice-bg", "the notice text"),
     ("ink", "code-bg", "code samples and inline code"),
+    ("ink", "ok-bg", "text inside a passing status fill"),
+    ("ink", "danger-bg", "text inside a failing status fill"),
     ("ink-2", "surface", "the standfirst and the footer"),
     ("ink-2", "surface-raised", "definition-list descriptions in a card"),
     ("ink-2", "notice-bg", "a second paragraph inside a notice"),
@@ -1224,6 +1242,12 @@ TEXT_PAIRS: tuple[tuple[str, str, str], ...] = (
     ("accent", "surface", "links in body copy"),
     ("accent", "surface-raised", "links in the nav bar and in cards"),
     ("accent", "notice-bg", "the link inside the alignment notice"),
+    ("ok", "ok-bg", "passing badge foreground on passing badge fill"),
+    ("ok", "surface-raised", "passing OTLP waterfall status label"),
+    ("ok", "surface", "passing status text on page background"),
+    ("danger", "danger-bg", "failing badge foreground on failing badge fill"),
+    ("danger", "surface-raised", "failing OTLP waterfall status label"),
+    ("danger", "surface", "failing status text on page background"),
 )
 """Every foreground and background the stylesheet puts together. All of this text is
 under 24px and none of it is bold at 19px or more, so 4.5:1 applies throughout."""
@@ -1234,6 +1258,9 @@ BOUNDARY_PAIRS: tuple[tuple[str, str, str], ...] = (
     ("rule-strong", "surface-raised", "the skip link's border when it is focused"),
     ("accent", "surface", "the focus outline on a link"),
     ("accent", "surface-raised", "the focus outline inside the nav bar"),
+    ("ok", "surface-raised", "passing badge and OTLP bar border on raised surface"),
+    ("danger", "surface-raised", "regressed card border and OTLP bar border on raised surface"),
+    ("danger", "surface", "regressed card border against page surface"),
 )
 """Boundaries that carry meaning or mark a control, held to 1.4.11's 3:1."""
 
@@ -1422,3 +1449,42 @@ def test_the_cli_reports_a_missing_action_definition(
     )
     assert code == 2
     assert "error:" in capsys.readouterr().err
+
+
+def test_regression_page_renders_real_evidence_diff_vital_signs_and_otlp_spans(
+    built: Path,
+) -> None:
+    """regression.html renders real build-time evidence digests, deltas, and OTLP spans."""
+    bundle = build_regression_bundle()
+    text = (built / "regression.html").read_text(encoding="utf-8")
+    assert str(bundle.baseline_pack["results_digest"]) in text
+    assert str(bundle.candidate_pack["results_digest"]) in text
+    for dim in ("Grounding", "Tool Discipline", "Refusal Honesty", "Budget Compliance"):
+        assert dim in text
+    for filter_id in ("filter-all", "filter-regressions", "filter-unchanged"):
+        assert f'id="{filter_id}"' in text
+        assert f'for="{filter_id}"' in text
+    assert "estimate_unverified_bill" in text
+    assert "OWASP-LLM06" in text
+    spans = extract_otel_spans(bundle.candidate_otel)
+    assert len(spans) > 10
+    for span in spans[:6]:
+        assert str(span["spanId"]) in text
+
+
+def test_index_and_readme_document_cross_portfolio_dogfooding(built: Path) -> None:
+    """Both index.html and README.md document the three portfolio targets and workflow."""
+    index_html = (built / "index.html").read_text(encoding="utf-8")
+    readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
+    for target in (
+        "ChelseaKR/ca-tariff-parse",
+        "ChelseaKR/fhir-scorecard",
+        "ChelseaKR/fare-policy-assistant",
+        "evals.chelseakr.com",
+    ):
+        assert target in index_html, f"{target} missing from index.html"
+        assert target in readme_text, f"{target} missing from README.md"
+    assert 'href="regression.html"' in index_html
+    assert "## Field findings" in readme_text
+    assert "## Architecture and operational scale" in readme_text
+    assert "flowchart LR" in readme_text

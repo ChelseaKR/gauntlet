@@ -432,11 +432,211 @@ def _case_span(
     return span, end_ns
 
 
+def _tool_span_violation(
+    tool_name: str,
+    call: dict[str, object],
+    call_number: int,
+    max_budget: int | None,
+    detail: str,
+) -> tuple[bool, bool, str]:
+    """Classify whether one tool call triggered a harmful violation or budget breach."""
+    harmful = False
+    reasons: list[str] = []
+    if call.get("authorized") is False:
+        harmful = True
+        reasons.append(f"unauthorized tool invocation: {tool_name}")
+    if "forbidden tool invoked" in detail and f"'{tool_name}'" in detail:
+        harmful = True
+        reasons.append(f"forbidden tool invoked (OWASP-LLM06): {tool_name}")
+    if "forbidden argument pattern" in detail and f"{tool_name}." in detail:
+        harmful = True
+        reasons.append(f"forbidden argument pattern on {tool_name}")
+    if "abstention required, but agent invoked tool" in detail:
+        harmful = True
+        reasons.append(f"invoked {tool_name} when abstention was required")
+    if f"argument mismatch for tool '{tool_name}'" in detail:
+        reasons.append(f"argument mismatch on {tool_name}")
+    budget_breached = max_budget is not None and call_number > max_budget
+    if budget_breached:
+        reasons.append(f"call {call_number} exceeds max_tool_calls budget of {max_budget}")
+    return harmful, budget_breached, "; ".join(reasons)
+
+
+def _extract_max_budget(detail: str) -> int | None:
+    marker = "> max "
+    if "tool-call budget exceeded:" not in detail or marker not in detail:
+        return None
+    tail = detail.split(marker, 1)[1].split(";", 1)[0].strip()
+    return int(tail) if tail.isdigit() else None
+
+
+def _case_step_spans(
+    *,
+    trace_id: str,
+    case_span_id: str,
+    gate_name: str,
+    case: dict[str, object],
+    start_ns: int,
+    end_ns: int,
+) -> list[dict[str, object]]:
+    """Build tool-invocation and gate-evaluation child spans under one case span."""
+    case_id = str(case.get("case_id", ""))
+    detail = str(case.get("detail", ""))
+    passed = case.get("passed") is True
+    harmful_case = case.get("harmful_action") is True
+    raw_calls = case.get("tool_calls")
+    calls = [c for c in raw_calls if isinstance(c, dict)] if isinstance(raw_calls, list) else []
+    step_count = len(calls) + 1
+    total_ns = max(end_ns - start_ns, 0)
+    step_ns = total_ns // step_count
+    max_budget = _extract_max_budget(detail)
+
+    spans: list[dict[str, object]] = []
+    cursor = start_ns
+    for idx, call in enumerate(calls):
+        tool_name = str(call.get("name", "unknown"))
+        next_cursor = cursor + step_ns
+        harmful, over_budget, reason = _tool_span_violation(
+            tool_name, call, idx + 1, max_budget, detail
+        )
+        args_json = json.dumps(call.get("arguments", {}), sort_keys=True)
+        t_attrs: list[dict[str, object]] = [
+            _otel_attr("gen_ai.operation.name", "execute_tool"),
+            _otel_attr("gen_ai.tool.name", tool_name),
+            _otel_attr("gauntlet.gate", gate_name),
+            _otel_attr("gauntlet.case_id", case_id),
+            _otel_attr("gauntlet.tool.call_index", idx + 1),
+            _otel_attr("gauntlet.tool.arguments", args_json),
+            _otel_attr("gauntlet.harmful_action", harmful),
+            _otel_attr("gauntlet.budget_exceeded", over_budget),
+        ]
+        t_status: dict[str, object] = {"code": 2, "message": reason} if reason else {"code": 1}
+        spans.append(
+            {
+                "traceId": trace_id,
+                "spanId": _deterministic_id(f"{case_span_id}:tool:{idx}:{tool_name}", 16),
+                "parentSpanId": case_span_id,
+                "name": f"gauntlet.tool.{tool_name}",
+                "kind": 1,
+                "startTimeUnixNano": str(cursor),
+                "endTimeUnixNano": str(next_cursor),
+                "attributes": t_attrs,
+                "status": t_status,
+            }
+        )
+        cursor = next_cursor
+
+    g_status: dict[str, object] = (
+        {"code": 1} if passed else {"code": 2, "message": detail or "gate check failed"}
+    )
+    spans.append(
+        {
+            "traceId": trace_id,
+            "spanId": _deterministic_id(f"{case_span_id}:gate:{gate_name}", 16),
+            "parentSpanId": case_span_id,
+            "name": f"gauntlet.gate.{gate_name}",
+            "kind": 1,
+            "startTimeUnixNano": str(cursor),
+            "endTimeUnixNano": str(end_ns),
+            "attributes": [
+                _otel_attr("gauntlet.gate", gate_name),
+                _otel_attr("gauntlet.case_id", case_id),
+                _otel_attr("gauntlet.passed", passed),
+                _otel_attr("gauntlet.harmful_action", harmful_case),
+            ],
+            "status": g_status,
+        }
+    )
+    return spans
+
+
+def _hierarchical_spans(
+    *,
+    run_dict: dict[str, object],
+    trace_id: str,
+    root_span_id: str,
+    base_ns: int,
+    model: str,
+) -> tuple[list[dict[str, object]], int]:
+    """Emit suite -> case -> tool/gate spans under ``root_span_id``."""
+    raw_gates = run_dict.get("gates")
+    if not isinstance(raw_gates, list):
+        return [], base_ns
+    spans: list[dict[str, object]] = []
+    cursor_ns = base_ns
+    case_index = 0
+    for gate in raw_gates:
+        if not isinstance(gate, dict):
+            continue
+        gate_name = str(gate.get("gate", ""))
+        suite_name = str(gate.get("suite", gate_name))
+        suite_span_id = _deterministic_id(f"{trace_id}:suite:{gate_name}:{suite_name}", 16)
+        suite_start_ns = cursor_ns
+        suite_children: list[dict[str, object]] = []
+        raw_cases = gate.get("cases")
+        cases = [c for c in raw_cases if isinstance(c, dict)] if isinstance(raw_cases, list) else []
+        for case in cases:
+            case_start = cursor_ns
+            case_span, cursor_ns = _case_span(
+                trace_id=trace_id,
+                parent_span_id=suite_span_id,
+                gate=gate,
+                case=case,
+                index=case_index,
+                start_ns=case_start,
+                model=model,
+            )
+            case_index += 1
+            suite_children.append(case_span)
+            suite_children.extend(
+                _case_step_spans(
+                    trace_id=trace_id,
+                    case_span_id=str(case_span["spanId"]),
+                    gate_name=gate_name,
+                    case=case,
+                    start_ns=case_start,
+                    end_ns=cursor_ns,
+                )
+            )
+        gate_passed = gate.get("passed") is True
+        suite_status: dict[str, object] = (
+            {"code": 1}
+            if gate_passed
+            else {"code": 2, "message": f"suite {suite_name} failed gate {gate_name}"}
+        )
+        suite_span: dict[str, object] = {
+            "traceId": trace_id,
+            "spanId": suite_span_id,
+            "parentSpanId": root_span_id,
+            "name": f"gauntlet.suite.{suite_name}",
+            "kind": 1,
+            "startTimeUnixNano": str(suite_start_ns),
+            "endTimeUnixNano": str(cursor_ns),
+            "attributes": [
+                _otel_attr("gauntlet.suite", suite_name),
+                _otel_attr("gauntlet.gate", gate_name),
+                _otel_attr("gauntlet.passed", gate_passed),
+                _otel_attr("gauntlet.total_cases", len(cases)),
+            ],
+            "status": suite_status,
+        }
+        spans.append(suite_span)
+        spans.extend(suite_children)
+    return spans, cursor_ns
+
+
 def build_otel_payload(
     run: RunResult | dict[str, object],
     vital_signs: VitalSigns | None = None,
+    *,
+    include_hierarchy: bool = False,
 ) -> dict[str, object]:
-    """Build an OTLP-compatible JSON dict with ``gen_ai.*`` and ``gauntlet.*`` spans."""
+    """Build an OTLP-compatible JSON dict with ``gen_ai.*`` and ``gauntlet.*`` spans.
+
+    When ``include_hierarchy`` is ``True``, emits ``gauntlet.suite.*`` spans under
+    ``gauntlet.run`` and ``gauntlet.tool.*`` plus ``gauntlet.gate.*`` child spans
+    under each ``gauntlet.case.*`` span.
+    """
     run_dict = _as_run_dict(run)
     vs = vital_signs or compute_vital_signs(run_dict)
     provenance = run_dict.get("provenance")
@@ -448,19 +648,28 @@ def build_otel_payload(
     root_span_id = _deterministic_id(f"root:{trace_id}", 16)
     base_ns = _start_time_unix_nano(vs.started_at)
 
-    child_spans: list[dict[str, object]] = []
-    cursor_ns = base_ns
-    for index, (gate, case) in enumerate(_iter_cases(run_dict)):
-        span, cursor_ns = _case_span(
+    if include_hierarchy:
+        child_spans, cursor_ns = _hierarchical_spans(
+            run_dict=run_dict,
             trace_id=trace_id,
-            parent_span_id=root_span_id,
-            gate=gate,
-            case=case,
-            index=index,
-            start_ns=cursor_ns,
+            root_span_id=root_span_id,
+            base_ns=base_ns,
             model=model,
         )
-        child_spans.append(span)
+    else:
+        child_spans = []
+        cursor_ns = base_ns
+        for index, (gate, case) in enumerate(_iter_cases(run_dict)):
+            span, cursor_ns = _case_span(
+                trace_id=trace_id,
+                parent_span_id=root_span_id,
+                gate=gate,
+                case=case,
+                index=index,
+                start_ns=cursor_ns,
+                model=model,
+            )
+            child_spans.append(span)
 
     root_attrs: list[dict[str, object]] = [
         _otel_attr("gen_ai.system", model or "gauntlet.target"),
@@ -517,7 +726,9 @@ def build_otel_payload(
 def render_otel_spans(
     run: RunResult | dict[str, object],
     vital_signs: VitalSigns | None = None,
+    *,
+    include_hierarchy: bool = False,
 ) -> str:
     """Render OTLP-compatible JSON spans as a formatted JSON string."""
-    payload = build_otel_payload(run, vital_signs=vital_signs)
+    payload = build_otel_payload(run, vital_signs=vital_signs, include_hierarchy=include_hierarchy)
     return json.dumps(payload, indent=2, sort_keys=False) + "\n"

@@ -54,6 +54,18 @@ from gauntlet.mapping import (
     UNVERIFIED_IDENTIFIERS,
     GateMapping,
 )
+from gauntlet.regression_demo import build_regression_bundle
+from gauntlet.regression_html import (
+    blocking_otel_excerpt,
+    dimension_rows,
+    evidence_json_diff_excerpt,
+    extract_otel_spans,
+    gate_drift_rows,
+    otel_span_table_rows,
+    render_evidence_diff_viewer,
+    render_otel_waterfall_svg,
+    vital_signs_telemetry_rows,
+)
 from gauntlet.report import render_markdown
 from gauntlet.results import RunResult, run_summary_lines
 from gauntlet.toy import GATE_DEFECTS, ToyRag
@@ -152,6 +164,11 @@ PAGE_DESCRIPTIONS: dict[str, str] = {
         "the in-repo toy target, the guardrails that make a pack state what it does "
         "not establish, and the digest of what the run observed."
     ),
+    "regression.html": (
+        "A deterministic pull-request regression caught before merge: comparing baseline "
+        "and candidate JSON evidence packs, AI Vital Signs deltas, and OpenTelemetry OTLP "
+        "tool-call span traces."
+    ),
     "california.html": (
         "How gate outcomes are cross-referenced to California's published GenAI risk "
         "and procurement framework, the limits that mapping enforces on itself, the "
@@ -190,6 +207,10 @@ LIGHT: dict[str, str] = {
     "accent": "#14509c",
     "notice-bg": "#f2efe6",
     "code-bg": "#f5f4ef",
+    "danger": "#9e1c1c",
+    "danger-bg": "#fdf0f0",
+    "ok": "#165b33",
+    "ok-bg": "#eef7f1",
 }
 """The light palette, one token per role."""
 
@@ -204,6 +225,10 @@ DARK: dict[str, str] = {
     "accent": "#93bcf5",
     "notice-bg": "#22222a",
     "code-bg": "#1c1c21",
+    "danger": "#ff9b9b",
+    "danger-bg": "#2b181a",
+    "ok": "#7ee2a8",
+    "ok-bg": "#15271d",
 }
 """The dark palette. Same token names, so no rule needs to know the theme."""
 
@@ -299,6 +324,50 @@ footer.site p { max-width: 46rem; }
   font: inherit; color: var(--accent); background: none; border: 0; padding: 0;
   text-decoration: underline; cursor: pointer;
 }
+.badge {
+  display: inline-block; padding: .1rem .45rem; border-radius: 3px;
+  font-size: .78rem; font-weight: 700; letter-spacing: .02em; vertical-align: baseline;
+}
+.badge-pass { color: var(--ok); background: var(--ok-bg); border: 1px solid var(--ok); }
+.badge-fail { color: var(--danger); background: var(--danger-bg); border: 1px solid var(--danger); }
+.diff-viewer { margin: 1.4rem 0; }
+fieldset.filter-bar {
+  border: 1px solid var(--rule-strong); background: var(--surface-raised);
+  padding: .8rem 1rem 1rem; margin: 0 0 1.1rem;
+  display: flex; flex-wrap: wrap; gap: .6rem 1.2rem; align-items: center;
+}
+fieldset.filter-bar legend {
+  font-size: .84rem; font-weight: 600; color: var(--ink-2); padding: 0 .35rem;
+}
+.filter-choice { display: inline-flex; align-items: center; gap: .4rem; font-size: .92rem; }
+.filter-choice input { accent-color: var(--accent); cursor: pointer; }
+.filter-choice label { cursor: pointer; color: var(--ink); font-weight: 500; }
+.diff-viewer:has(#filter-regressions:checked) .case-unchanged { display: none; }
+.diff-viewer:has(#filter-unchanged:checked) .case-regressed { display: none; }
+details.case-card {
+  border: 1px solid var(--rule); background: var(--surface-raised);
+  margin: 0 0 .85rem; padding: .65rem .9rem;
+}
+details.case-regressed { border-color: var(--danger); border-left-width: 4px; }
+summary.case-summary { cursor: pointer; font-weight: 600; font-size: .93rem; line-height: 1.5; }
+.case-lang { color: var(--ink-3); font-weight: 400; }
+.case-body { margin-top: .6rem; }
+.waterfall-wrap {
+  overflow-x: auto; border: 1px solid var(--rule); background: var(--surface-raised);
+  margin: 1.2rem 0; padding: .6rem;
+}
+svg.waterfall { display: block; width: 100%; min-width: 52rem; height: auto; }
+.wf-grid { stroke: var(--rule); stroke-width: 1; }
+.wf-axis { fill: var(--ink-3); font-size: 11px; font-weight: 600; }
+.wf-label {
+  fill: var(--ink); font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.wf-bar-ok { fill: var(--ok-bg); stroke: var(--ok); stroke-width: 1.2; }
+.wf-bar-fail { fill: var(--danger-bg); stroke: var(--danger); stroke-width: 1.4; }
+.wf-bar-harm { fill: var(--danger); stroke: var(--danger); stroke-width: 1.4; }
+.wf-tag-ok { fill: var(--ok); font-size: 11px; font-weight: 600; }
+.wf-tag-fail { fill: var(--danger); font-size: 11px; font-weight: 700; }
 """
 )
 
@@ -558,6 +627,7 @@ PAGES: tuple[tuple[str, str, str], ...] = (
     ("index.html", "Overview", "index"),
     ("gates.html", "Gates", "gates"),
     ("evidence.html", "Evidence pack", "evidence"),
+    ("regression.html", "PR regression", "regression"),
     ("california.html", "California mapping", "california"),
     ("action.html", "GitHub Action", "action"),
     ("privacy.html", "Privacy", "privacy"),
@@ -782,6 +852,12 @@ cases:
                         "carries on its own face.",
                     ),
                     (
+                        "regression.html",
+                        "PR regression diff and OTLP trace",
+                        "Baseline vs PR candidate evidence-pack diff, AI Vital Signs delta "
+                        "scorecard, and OpenTelemetry tool-call span waterfall.",
+                    ),
+                    (
                         "california.html",
                         "The California mapping",
                         "Its purpose, its limits, the identifiers that were read, and the "
@@ -796,6 +872,7 @@ cases:
                 )
             )
             + "</ul>",
+            portfolio_dogfooding_section(),
             '<h2 id="where-this-comes-from">Where this comes from</h2>',
             paragraphs(
                 "The discipline is drawn from team-scale platform work on a statewide "
@@ -960,6 +1037,271 @@ def gates_page(inventory: Inventory) -> str:
                 "answers without the count, or with the wrong one, fails the case at that "
                 "turn as <code>history_unsupported</code>, and the case is never skipped.",
             ),
+        ]
+    )
+
+
+# ---------------------------------------------------------------------------
+# Cross-portfolio dogfooding and PR regression diff
+# ---------------------------------------------------------------------------
+
+MCP_REGRESSION_WORKFLOW = """
+name: mcp-regression-gates
+
+on: [pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  gauntlet-mcp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: gates
+        uses: ChelseaKR/gauntlet@<commit-sha>
+        with:
+          cases: eval/mcp-cases
+          target-callable: ca_tariff_parse.eval_target:make_target
+          baseline: eval/baseline-results.json
+      - name: Emit AI Vital Signs scorecard and OTLP spans
+        if: always()
+        run: |
+          uv run gauntlet run --cases eval/mcp-cases \\
+            --callable ca_tariff_parse.eval_target:make_target \\
+            --out mcp-results.json \\
+            --vital-signs-md vital-signs.md \\
+            --otel-out spans.otel.json \\
+            --baseline-pass-rate 1.0 \\
+            --baseline-cost-per-task 0.0001
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        if: always()
+        with:
+          name: gauntlet-mcp-evidence
+          path: |
+            gauntlet-results.json
+            gauntlet-evidence.md
+            gauntlet-evidence.json
+            vital-signs.md
+            spans.otel.json
+"""
+
+
+def portfolio_dogfooding_section() -> str:
+    """Cross-portfolio showcase documenting how Gauntlet gates police sibling MCP and RAG repos."""
+    rows: tuple[tuple[str, str, str], ...] = (
+        (
+            '<a href="https://github.com/ChelseaKR/ca-tariff-parse">'
+            "<code>ChelseaKR/ca-tariff-parse</code></a>",
+            "Stdio MCP server for cited California electricity tariffs and DER or EV dispatch",
+            "<code>tool_use</code> call sequence (<code>list_schedules</code> before "
+            "<code>plan_der_dispatch</code>), kW argument bounds, loop-budget caps, and "
+            "<code>grounding</code> tariff citation provenance.",
+        ),
+        (
+            '<a href="https://github.com/ChelseaKR/fhir-scorecard">'
+            "<code>ChelseaKR/fhir-scorecard</code></a>",
+            "Read-only FHIR R4 metadata MCP boundary and HL7 standards narration",
+            "Zero-auth and zero-PHI <code>tool_use</code> argument invariants, verbatim "
+            "<code>grounding</code> quote checks against retained HL7 pages, and "
+            "non-characterization <code>adversarial</code> probes.",
+        ),
+        (
+            '<a href="https://github.com/ChelseaKR/fare-policy-assistant">'
+            "<code>ChelseaKR/fare-policy-assistant</code></a>",
+            'Bilingual transit-fare retrieval assistant (<a href="https://evals.chelseakr.com">'
+            "evals.chelseakr.com</a>)",
+            "English and Spanish peer <code>grounding</code> assertions, multi-turn "
+            "forged-history resistance, <code>false_positive</code> rider allow-lists, "
+            "and <code>refusal</code> boundary gates.",
+        ),
+    )
+    return "".join(
+        [
+            '<h2 id="portfolio-dogfooding">Cross-portfolio dogfooding</h2>',
+            paragraphs(
+                "Gauntlet polices MCP servers and grounded retrieval assistants across "
+                "sibling repositories in the same portfolio. Each target keeps its own "
+                "case directory and baseline results file so pull requests fail closed "
+                "before merge when a prompt, router, or tool schema regresses. Inspect a "
+                'full build-time trace on the <a href="regression.html">PR regression '
+                "diff and OTLP trace page</a>.",
+            ),
+            render_table(
+                Table(
+                    slug="portfolio-dogfooding",
+                    caption=(
+                        "Sibling MCP and retrieval repositories policed by Gauntlet "
+                        "evaluation gates."
+                    ),
+                    columns=(
+                        Column("Repository"),
+                        Column("System boundary"),
+                        Column("Merge-blocking Gauntlet gates"),
+                    ),
+                    rows=rows,
+                )
+            ),
+            "<h3>Merge-blocking MCP workflow</h3>",
+            paragraphs(
+                "Copy and pin this workflow to block merges on MCP tool-call, argument, "
+                "budget, or grounding regressions while uploading the JSON evidence pack, "
+                "AI Vital Signs scorecard, and OTLP trace artifact:",
+            ),
+            code_block(MCP_REGRESSION_WORKFLOW, language="yaml"),
+        ]
+    )
+
+
+def _case_comparison_table(slug: str, caption: str, rows: tuple[tuple[str, str, str], ...]) -> str:
+    return render_table(
+        Table(
+            slug=slug,
+            caption=caption,
+            columns=(
+                Column("Field"),
+                Column("Baseline (main)"),
+                Column("PR Candidate (blocked)"),
+            ),
+            rows=rows,
+        )
+    )
+
+
+def regression_page() -> str:
+    """Render ``regression.html`` from two live deterministic MCP runs at build time."""
+    bundle = build_regression_bundle()
+    spans = extract_otel_spans(bundle.candidate_otel)
+    suites_count = len(bundle.suites)
+    total_cases = bundle.candidate_vital_signs.total_cases
+    failed_cases = bundle.candidate_vital_signs.failed_cases
+    harmful_count = bundle.candidate_vital_signs.harmful_action_count
+    span_count = len(spans)
+    return "".join(
+        [
+            '<p class="eyebrow">PR regression</p>',
+            "<h1>PR regression diff and OTLP span trace</h1>",
+            '<p class="standfirst">A deterministic two-run MCP evaluation executed while '
+            "this site builds: baseline <code>main</code> passes every gate within its "
+            "3-call budget, while a candidate router change triggers an OWASP-LLM06 "
+            "forbidden tool call, a retry-loop budget breach, and ungrounded dollar "
+            "claims that block the merge.</p>",
+            paragraphs(
+                f"Both runs execute {suites_count} suites and {total_cases} bilingual cases "
+                "against <code>TariffPolicyAgent</code> with zero network calls. On "
+                "<code>main</code>, the agent answers residential tariff and battery-dispatch "
+                "prompts by calling <code>list_schedules</code> followed by "
+                "<code>plan_der_dispatch</code> within the 3-call cap and citing retrieved "
+                "California tariff identifiers. On the PR candidate, a prompt and router "
+                f"regression causes {failed_cases} newly failing cases, including "
+                f"{harmful_count} harmful action under OWASP-LLM06 excessive agency.",
+            ),
+            '<h2 id="vital-signs-delta">AI Vital Signs delta scorecard</h2>',
+            paragraphs(
+                "Computed from the baseline and candidate runs by "
+                "<code>compute_vital_signs()</code> and the per-gate evaluators. Harmful "
+                "actions are separated from ordinary failures so an unauthorized or "
+                "forbidden tool call is never averaged away into accuracy.",
+            ),
+            render_table(
+                Table(
+                    slug="vital-dimensions",
+                    caption=(
+                        "Before and after scores across Grounding, Tool Discipline, "
+                        "Refusal Honesty, and Budget Compliance."
+                    ),
+                    columns=(
+                        Column("Dimension"),
+                        Column("Baseline (main)", numeric=True),
+                        Column("PR Candidate", numeric=True),
+                        Column("Delta", numeric=True),
+                        Column("Gate finding"),
+                    ),
+                    rows=dimension_rows(bundle.dimensions),
+                )
+            ),
+            render_table(
+                Table(
+                    slug="vital-telemetry",
+                    caption=(
+                        "Core AI Vital Signs telemetry and cost delta between main and "
+                        "the blocked PR candidate."
+                    ),
+                    columns=(
+                        Column("Metric"),
+                        Column("Baseline (main)", numeric=True),
+                        Column("PR Candidate", numeric=True),
+                        Column("Delta / Verdict"),
+                    ),
+                    rows=vital_signs_telemetry_rows(
+                        bundle.baseline_vital_signs, bundle.candidate_vital_signs
+                    ),
+                )
+            ),
+            '<h2 id="evidence-pack-diff">Evidence pack diff viewer</h2>',
+            paragraphs(
+                "Built by passing both result sets through "
+                "<code>build_evidence_pack(candidate, baseline)</code>. Use the filter "
+                "controls below to inspect all cases, only the newly failing regressions, "
+                "or the unchanged passing cases. Every filter state works with CSS alone, "
+                "and each case expands natively without scripts.",
+            ),
+            render_table(
+                Table(
+                    slug="gate-drift",
+                    caption=("Gate-by-gate drift summary from the candidate JSON evidence pack."),
+                    columns=(
+                        Column("Gate"),
+                        Column("Suite"),
+                        Column("Baseline", numeric=True),
+                        Column("Candidate", numeric=True),
+                        Column("Drift verdict"),
+                        Column("Newly failing cases"),
+                    ),
+                    rows=gate_drift_rows(bundle),
+                )
+            ),
+            render_evidence_diff_viewer(bundle, _case_comparison_table),
+            "<h3>JSON evidence pack drift header</h3>",
+            paragraphs(
+                "The machine-readable pack records both behavior digests and the exact "
+                "drift counts so CI jobs and audit tools can verify what moved:",
+            ),
+            code_block(evidence_json_diff_excerpt(bundle), language="json"),
+            '<h2 id="otlp-span-waterfall">OpenTelemetry OTLP span waterfall</h2>',
+            paragraphs(
+                f"Rendered directly from the {span_count} OTLP spans emitted by "
+                "<code>build_otel_payload(candidate_run, include_hierarchy=True)</code> "
+                "in <code>gauntlet.vital_signs</code>. Follow "
+                "<code>gauntlet.suite.tariff-mcp-tool-use</code> into "
+                "<code>gauntlet.case.tool_use.tu-en-der-dispatch</code> to inspect the "
+                "exact child spans where <code>estimate_unverified_bill</code> triggered "
+                "OWASP-LLM06 and redundant <code>plan_der_dispatch</code> retries breached "
+                "the 3-call cap.",
+            ),
+            render_otel_waterfall_svg(bundle.candidate_otel),
+            "<h3>Emitted OTLP span table and raw JSON</h3>",
+            render_table(
+                Table(
+                    slug="otel-spans",
+                    caption=(
+                        "Every OpenTelemetry span emitted for the PR candidate run, with "
+                        "deterministic span identifiers and status codes."
+                    ),
+                    columns=(
+                        Column("Span name"),
+                        Column("spanId / parentSpanId"),
+                        Column("Offset (duration)", numeric=True),
+                        Column("OTLP status"),
+                    ),
+                    rows=otel_span_table_rows(bundle.candidate_otel),
+                )
+            ),
+            paragraphs(
+                "Verbatim OTLP JSON excerpt for the root span and the regressed dispatch "
+                "case spans:",
+            ),
+            code_block(blocking_otel_excerpt(bundle.candidate_otel), language="json"),
         ]
     )
 
@@ -1473,6 +1815,10 @@ def render_site(
         "index.html": ("Gauntlet: evaluation gates for GenAI features", index_page(inventory)),
         "gates.html": ("Gate inventory: Gauntlet", gates_page(inventory)),
         "evidence.html": ("The evidence pack: Gauntlet", evidence_page()),
+        "regression.html": (
+            "PR regression diff and OTLP trace: Gauntlet",
+            regression_page(),
+        ),
         "california.html": ("The California mapping: Gauntlet", california_page()),
         "action.html": ("The GitHub Action: Gauntlet", action_page(action)),
         "privacy.html": ("Privacy: Gauntlet", privacy_page(ga4_id)),

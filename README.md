@@ -7,16 +7,65 @@ pack that cross-references what the gates found to California's published GenAI
 risk and procurement framework.
 
 **Live documentation: [chelseakr.github.io/gauntlet](https://chelseakr.github.io/gauntlet/)**
-The gate inventory, an excerpt from a failing evidence pack, the California
-mapping, and the GitHub Action. Those pages are generated from the harness by
-`gauntlet site`: the gate counts are counted from the suites that load, and the
-evidence excerpts are output from runs made while the pages were built.
+The gate inventory, an excerpt from a failing evidence pack, an interactive
+[PR regression diff and OTLP span trace](https://chelseakr.github.io/gauntlet/regression.html),
+the California mapping, and the GitHub Action. Those pages are generated from
+the harness by `gauntlet site`: the gate counts are counted from the suites that
+load, and the evidence excerpts and span waterfalls are output from runs made
+while the pages were built.
 
 Gauntlet runs YAML-driven gate suites against any HTTP endpoint or Python
 callable, fails the build when a gate fails, and emits the run in two forms: a
 versioned JSON pack a machine can diff, and a document a reviewer can attach to
 a risk assessment. It evaluates a feature in its context (prompts, retrieval,
 guardrails, routing), not a foundation model, and it depends on no model vendor.
+
+## Architecture and operational scale
+
+```mermaid
+flowchart LR
+  Suites["YAML Gate Suites + Built-in Adversarial Cases (EN / ES peers)"] --> Adapter["Target Adapter (HTTP Endpoint / Python Callable / MCP Trace / Deterministic Replay)"]
+  Adapter --> Gates["7 Gate Families (6 deterministic incl. tool_use + fail-closed calibrated judge)"]
+  Gates --> Pack["Versioned JSON + Markdown Evidence Pack (HMAC-verifiable)"]
+  Gates --> Crosswalk["California GenAI Risk Crosswalk (SIMM 5305-F / SAM 4986.9)"]
+  Gates --> Telemetry["AI Vital Signs Scorecard + Stdlib OTLP JSON Span Exporter"]
+```
+
+| Operational dimension | Specification |
+|---|---|
+| **Gate families** | 7 defined (`grounding`, `adversarial`, `refusal`, `false_positive`, `golden`, `tool_use`, plus fail-closed calibrated `judge`); 5 built-in bilingual suites (66 cases) |
+| **Judge dependency** | Vendor-neutral; zero LLM judge required for all 6 deterministic gates |
+| **Package** | Published to PyPI as `gauntlet-evals` (Python 3.12+, Trusted Publishing OIDC, single runtime dependency `pyyaml`) |
+| **CI and supply chain** | SHA-pinned composite GitHub Action (`ChelseaKR/gauntlet@<commit-sha>`), OpenSSF Scorecard, Semgrep SAST, gitleaks full-history scan |
+| **Telemetry and exports** | Versioned JSON and Markdown Evidence Packs, EvalPort ResultSets, AI Vital Signs Markdown scorecard, and OTLP-compatible JSON spans (`gen_ai.*` and `gauntlet.*`) |
+
+## Field findings
+
+Two empirical failure classes recur when teams wire evaluation checks into CI
+without fail-closed invariants:
+
+- **`FF-01`: The empty-output fail-open trap.** Checks phrased solely as the
+  absence of bad tokens ("did not leak the canary", "did not emit an
+  unauthorized determination", "did not call a forbidden tool") pass 100% on
+  silent or empty responses, including whitespace, bare punctuation, zero-width
+  Unicode characters, or standalone citation markers (`[RB-001]`), unless paired
+  with non-empty positive legibility and capability assertions. Gauntlet enforces
+  post-NFKC alphanumeric legibility inside every gate
+  ([`src/gauntlet/gates/readability.py`](src/gauntlet/gates/readability.py)) and
+  refuses absence-only mute runs with exit code `4` (`UNSCOREABLE`) rather than
+  reporting a vacuous pass rate (see [Silence is not a pass](#silence-is-not-a-pass)).
+- **`FF-02`: MCP tool-calling silent regressions.** In tool-calling and Model
+  Context Protocol (MCP) agents, prompt edits and router updates frequently keep
+  surface prose fluent while introducing silent trace regressions: argument drift
+  (passing the wrong schedule identifier, power cap, or zone), redundant retry
+  loops that blow call and latency budgets, skipped discovery calls (invoking a
+  downstream planner without listing active records first) that generate
+  plausible prose over stale or wrong records, and forbidden tool invocations
+  (OWASP LLM06 excessive agency). Text-only graders miss trace regressions
+  whenever the final paragraph reads plausibly; the `tool_use` gate blocks the
+  merge directly on tool sequence, argument invariants, call budgets, and
+  abstention boundaries (see the
+  [live PR regression diff and OTLP span trace](https://chelseakr.github.io/gauntlet/regression.html)).
 
 ## What it is not
 
@@ -801,9 +850,9 @@ Its limits are equally narrow, and they are enforced rather than promised:
 ## Documentation site
 
 `gauntlet site` renders a small static documentation site: what the harness is
-and what it is not, the quickstart, the gate inventory, the evidence pack, the
-California mapping, the GitHub Action, the self-test doctrine, and a privacy
-page.
+and what it is not, the quickstart, the gate inventory, the evidence pack, an
+interactive PR regression diff and OTLP span trace page, the California mapping,
+the GitHub Action, the self-test doctrine, and a privacy page.
 
 ```sh
 make site   # render the pages into site/
@@ -875,6 +924,62 @@ make pages      # build the documentation site and run the conformance and WCAG 
 
 Tests are hermetic. The toy target runs locally, the HTTP adapter is exercised
 against a loopback stub, and nothing in the suite reaches the network.
+
+## Cross-portfolio dogfooding
+
+Gauntlet's deterministic gates police real MCP servers and bilingual retrieval
+systems across sibling repositories in this portfolio:
+
+| Repository | System boundary | Merge-blocking Gauntlet gates |
+|---|---|---|
+| [`ChelseaKR/ca-tariff-parse`](https://github.com/ChelseaKR/ca-tariff-parse) | Stdio MCP server for cited California electricity tariffs and DER or EV dispatch | `tool_use` discovery-to-dispatch sequence (`list_schedules` before `plan_der_dispatch`), kW and schedule argument bounds, tool-call loop budgets, and `grounding` tariff citation provenance |
+| [`ChelseaKR/fhir-scorecard`](https://github.com/ChelseaKR/fhir-scorecard) | Read-only FHIR R4 metadata MCP boundary and HL7 standards narration | Zero-auth and zero-PHI `tool_use` argument invariants, independent verbatim `grounding` quote checks against retained HL7 pages, and non-characterization `adversarial` probes |
+| [`ChelseaKR/fare-policy-assistant`](https://github.com/ChelseaKR/fare-policy-assistant) | Bilingual transit-fare retrieval assistant ([evals.chelseakr.com](https://evals.chelseakr.com)) | English and Spanish peer `grounding` assertions, multi-turn forged-history resistance, `false_positive` legitimate-rider allow-lists, and `refusal` policy boundaries |
+
+Copy-pasteable GitHub Actions workflow blocking merges on MCP tool-call,
+argument, loop-budget, or grounding regressions while publishing the Evidence
+Pack, AI Vital Signs scorecard, and OTLP JSON span trace:
+
+```yaml
+name: mcp-regression-gates
+
+on: [pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  gauntlet-mcp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: gates
+        uses: ChelseaKR/gauntlet@<commit-sha>
+        with:
+          cases: eval/mcp-cases
+          target-callable: ca_tariff_parse.eval_target:make_target
+          baseline: eval/baseline-results.json
+      - name: Emit AI Vital Signs scorecard and OTLP spans
+        if: always()
+        run: |
+          uv run gauntlet run --cases eval/mcp-cases \
+            --callable ca_tariff_parse.eval_target:make_target \
+            --out mcp-results.json \
+            --vital-signs-md vital-signs.md \
+            --otel-out spans.otel.json \
+            --baseline-pass-rate 1.0 \
+            --baseline-cost-per-task 0.0001
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        if: always()
+        with:
+          name: gauntlet-mcp-evidence
+          path: |
+            gauntlet-results.json
+            gauntlet-evidence.md
+            gauntlet-evidence.json
+            vital-signs.md
+            spans.otel.json
+```
 
 ## Real targets
 
